@@ -1,8 +1,8 @@
-# Sign Language Glove — ESP32-C3 sensor BLE firmware
+# Sign Language Glove — ESP32-C3 sensor BLE and speech playback firmware
 
-This firmware is the first glove prototype task: read five finger flex sensors and two MPU6050 motion sensors, then send each sample to an Android phone over Bluetooth Low Energy (BLE). It follows **Hardware Guide 1, shared contract C1.0**. The stream is 50 samples/second and uses the guide's fixed BLE service and packet format so the app can parse it consistently.
+This firmware reads five finger flex sensors and two MPU6050 motion sensors, sends samples to Android over BLE, and receives phone-generated speech for I2S playback through a MAX98357A. ESP32-C3 supports BLE GATT here; it does not support Bluetooth Classic/A2DP. Sensor packets remain the C1.0 40-byte contract.
 
-This sketch does not implement the speaker/audio path, microphone, battery gauge, or sign recognition. The phone receives raw sensor inputs; it can display and record them, while sign classification and speech are later app/model tasks.
+The phone must implement BLE PCM transmission as documented below. Microphone, battery gauge, and sign recognition are outside this firmware.
 
 ## Hardware connections
 
@@ -90,7 +90,9 @@ Paste this prompt into Gemini Build (or Gemini's Android app builder):
 >
 > GATT contract C1.0: SENSOR UUID `7d5a0002-3b6e-4f1a-9c2d-5e8a1b4c7f90` (Notify); CONTROL UUID `7d5a0003-3b6e-4f1a-9c2d-5e8a1b4c7f90` (Write); STATUS UUID `7d5a0004-3b6e-4f1a-9c2d-5e8a1b4c7f90` (Read/Notify). After connecting, request MTU 247 and wait for the MTU callback before enabling notifications. Enable SENSOR and STATUS notifications using Android's required local notification registration and CCCD writes. Write bytes `01 32` to CONTROL to start 50 Hz sensor streaming, `02` to stop, and `40` to request status.
 >
-> Parse each SENSOR notification as exactly 40 little-endian bytes: byte offset 0 `uint16 sequence`; offset 2 `uint32 timestampMs`; offset 6 five `uint16` flex millivolt values in thumb/index/middle/ring/little order; offset 16 six signed `int16` raw hand MPU6050 values ax,ay,az,gx,gy,gz; offset 28 six signed `int16` raw wrist MPU6050 values in the same order. Do not parse sensor values as text. Parse STATUS as 11 bytes: type at 0, battery millivolts uint16 at 1, battery percent at 3, mode at 4, flags at 5, audio-free uint16 at 6, firmware major/minor at 8/9, caps at 10. Battery is currently reported as zero and audio/mic capabilities are not implemented; show these as unavailable rather than as a real zero-percent battery.
+> Also implement AUDIO UUID `7d5a0005-3b6e-4f1a-9c2d-5e8a1b4c7f90` (Write Without Response preferred; Write supported). Convert Android TTS output to signed PCM16 little-endian, mono, 16 kHz before BLE transmission (resample/channel-convert explicitly; do not send WAV headers or compressed audio). Write `50` to CONTROL to start/reset audio, then chunk PCM into even payloads of at most 240 bytes and prefix each with an incrementing uint32 little-endian packet sequence. Pace writes to the 32 kB/s audio rate, handle Android GATT write-without-response queue limits without blocking the UI, and do not add per-packet acknowledgements. Write `51` to stop. Keep sensor notifications running concurrently. Track transmission duration and surface connection/write errors; do not claim playback is stable until sustained throughput is measured on the target phone and glove.
+>
+> Parse each SENSOR notification as exactly 40 little-endian bytes: byte offset 0 `uint16 sequence`; offset 2 `uint32 timestampMs`; offset 6 five `uint16` flex millivolt values in thumb/index/middle/ring/little order; offset 16 six signed `int16` raw hand MPU6050 values ax,ay,az,gx,gy,gz; offset 28 six signed `int16` raw wrist MPU6050 values in the same order. Do not parse sensor values as text. Parse STATUS as 11 bytes: type at 0, battery millivolts uint16 at 1, battery percent at 3, mode at 4, flags at 5, audio-free uint16 at 6, firmware major/minor at 8/9, caps at 10. Battery is currently reported as zero; show it as unavailable rather than as a real zero-percent battery. Capability bit 0 indicates PCM playback; microphone is not implemented.
 >
 > Make a dashboard showing BLE connection and streaming state, packet rate, latest sample timestamp, packet-loss count derived from sequence gaps (handle uint16 wraparound), and separate live values for all five flex sensors, both IMUs, and their six axes. Show sensor connection flags from STATUS; a missing IMU should be clearly indicated. Add readable live line graphs for flex readings and IMU motion, a Start/Stop Streaming button, and a Reset Session action for counters/graphs. Include a calibration screen that records each finger's open-hand and fist flex millivolt values and saves them locally; display a normalized bend value computed as `(mV - open_mV) / (fist_mV - open_mV)`, with safe handling when calibration values are equal. This app should display raw sensor data only and must not claim to recognize signs until a model is integrated.
 >
@@ -104,8 +106,37 @@ Paste this prompt into Gemini Build (or Gemini's Android app builder):
 - Move each IMU separately and verify the corresponding six raw values change. Keep the boards still to verify the readings settle.
 - Compare sequence numbers for gaps during a multi-minute stream. The guide's target is under 1% packet loss.
 
+## BLE speech playback (C1.1)
+
+The service keeps its existing UUIDs and adds AUDIO `7d5a0005-3b6e-4f1a-9c2d-5e8a1b4c7f90` (Write and Write Without Response). Request MTU 247. Each AUDIO write is one complete packet: `uint32 sequence LE` followed by 1–240 bytes of signed PCM16 little-endian mono samples. Payload length must be even. The selected format is fixed on both ends: **16,000 samples/s, 16-bit, mono PCM**. Do not send WAV headers, ADPCM, partial samples, or compressed audio. Sequence starts at any uint32 value and increments modulo 2^32; duplicates and old/out-of-order packets are rejected, gaps are counted. No per-packet ACK is used.
+
+At 240 audio bytes per write, PCM payload alone is 32 kB/s. This workspace has no measured phone-to-board throughput result, so this rate is an implementation choice requiring sustained on-device validation alongside 50 Hz sensor notifications. If it cannot sustain the rate, both Android and firmware need a separately agreed codec/packet contract (IMA ADPCM is 4:1 and about 8 kB/s, with codec CPU/quality tradeoffs); this firmware intentionally does not silently guess or decode a different format.
+
+Commands use the existing CONTROL characteristic: `50` starts audio and clears/resynchronizes the queue; `51` stops, clears queued audio, and mutes. Send `50` before the first audio packet. AUDIO-free in STATUS reports ring free bytes; STATUS capability bit 0 indicates PCM playback support. Audio buffers until 100 ms (3200 bytes), then I2S runs continuously. When data runs low, missing samples are zero padded and counted; packet overflow drops the entire incoming packet. Disconnect requests stop/mute and resets sequence tracking. The I2S task is separate from the NimBLE callback; callbacks only validate and copy packet data to the fixed SPSC ring.
+
+### MAX98357A wiring and safety
+
+| ESP32-C3 | MAX98357A | Notes |
+|---|---|---|
+| GPIO5 | BCLK | I2S bit clock |
+| GPIO6 | LRC/WS | 16 kHz word select |
+| GPIO7 | DIN | I2S data |
+| GPIO10 | SD_MODE | LOW muted during init/stop, HIGH for playback; pin is configurable in `pins.h` |
+| 5V supply (preferred) | VIN | Follow the breakout's rated VIN; common ground with ESP32 |
+| GND | GND | Shared ground |
+
+Connect an **8 Ω, 0.5 W** speaker only across the amplifier's differential `+` and `−` outputs. Never connect either speaker terminal to GND. Confirm the board's VIN rating, onboard 100 µF + 100 nF supply capacitors, gain resistor/configuration, and accessible SD_MODE pad before powering it. If the capacitors are absent, add them close to VIN/GND. MAX98357A has no I2C/register interface. Its gain is set by the board's GAIN resistor/strap (open is typically about 9 dB; 100 kΩ to VDD about 6 dB; 100 kΩ to GND about 3 dB). Firmware uses 0.5x digital volume, a 128-sample fade-in, and a -1.4 dBFS digital ceiling. The limiter only prevents digital clipping; it does **not** guarantee the speaker stays below 0.5 W. Start with low amplifier gain and low phone TTS level.
+
+The audio GPIO map is configurable, but verify the exact SuperMini clone exposes GPIO5/6/7/10 and that these do not conflict with board LED, USB, or attached peripherals. Existing sensor assignments remain GPIO0–4 and GPIO8/9. GPIO2 and GPIO9 have boot/strapping concerns; GPIO18/19 are avoided because they are USB pins. USB/serial operation and available free GPIOs have not been physically verified on the user's board.
+
+### Firmware design and bring-up
+
+I2S uses ESP32-C3 master, Philips standard framing, 16 kHz mono 16-bit, eight DMA descriptors, and 256-frame DMA blocks. It initializes once and is never restarted per BLE write. The fixed 8192-byte ring holds about 256 ms of PCM. The phone should connect, discover AUDIO, subscribe SENSOR/STATUS, write `50`, then send full PCM packets; it may concurrently write `01 32` to start sensors. Stop with `51` and `02` as needed. Serial diagnostics print packet/gap/bad/overrun/underrun/ring/I2S-error/free-heap summaries every five seconds.
+
+Before use, verify the actual board variant and GPIO exposure, USB flashing/serial, MAX98357A VIN and capacitors/GAIN/SD_MODE, correct 8 Ω 0.5 W speaker wiring, Arduino-ESP32 3.x and NimBLE-Arduino 2.x versions, and phone throughput. Test clean low-volume speech, short/long/rapid phrases, loud consonants, simultaneous sensors, packet loss, disconnect/reconnect mid-phrase, sustained transmission, and a 30-minute soak. Listen for speed/pitch errors, crackle, clipping, and gaps; monitor amplifier temperature. No physical wiring, compile, throughput, listening, thermal, or soak test was performed in this workspace.
+
 ## Notes and limitations
 
-- This implements only the sensor transport slice of the hardware guide. The C1.0 Android app can use the same BLE UUIDs and 40-byte input contract, but this version does not produce audio or classify signs.
+- Audio requires the Android side to implement the exact AUDIO packet and command contract above. PCM transport stability is not yet measured.
 - No test or compile was run here because the Arduino toolchain and board are not available in the workspace. Verify the sketch against the installed core/library versions and your exact SuperMini/MPU6050 modules before soldering the glove.
 - GPIO8/GPIO9 and GPIO2 have board-specific boot behavior called out by the guide. If upload/boot is unreliable, test without the related sensor wire and follow the guide's troubleshooting steps.
